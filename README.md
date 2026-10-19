@@ -34,6 +34,12 @@ The module provides complementary RF outputs labeled IOUT and its complement. Ro
 
 Both modes use a nominal 1 GHz system clock. Set up each module's physical reference before initialization. GUI clock choices program the DDS registers; they do not move physical selectors or detect clock presence. A common IO_UPDATE does not establish RF phase coherence between independent clocks.
 
+#### 2.1.1 Differential output
+
+As shown in the picture of AD9910 module, there exists two outputs which have a same frequency with a 180 degree phase difference. Thus, these two outputs are actually a pair of differential outputs. Both of them have a ~0.5V DC offset. To get the pure RF signal without DC signal and to improve the output's power, a Balun is used to convert them into one output that is their difference. A 6dBm gaining will get through this operation. The design of the differential board is shown below.
+
+![AD9910 module and connectors](diff.png)
+
 ### 2.2 Arduino Due and pin mapping
 
 Connect the computer to the Due's **Programming Port**, which is used for upload, serial communication and USB power to the Due. Supply the modules and switch boards through their installed power system. Use a common ground.
