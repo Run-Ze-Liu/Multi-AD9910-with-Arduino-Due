@@ -21,6 +21,19 @@ At initialization and reset, frequency is 100 MHz, amplitude is 0 and phase is 0
 
 The existing system consists of 20 AD9910 modules, one Arduino Due, 20 TB-M3SWA250DRB+ digital RF switches, one Arduino breakout board, and four physical-switch/power-supply boards.
 
+### 2.0 Important Notices
+
+**Please read the following precautions carefully before modifying any internal connections inside the box. Incorrect connections may cause permanent damage to the hardware.**
+
+1. **Incorrect power supply labels on the PCB:** The **+5 V and −5 V labels are reversed** on the RF switch's 3-pin power connector. Always **verify the actual voltage and polarity with a multimeter** before connecting the RF switch. Incorrect wiring, especially on the **−5 V supply**, may **permanently damage the RF switch**.
+
+2. **Internal/external clock selection:** When switching between the internal and external reference clocks, make sure to **change the physical clock-selection switch** on the DDS module accordingly. Otherwise, the DDS may **fail to produce a valid output signal**.
+
+3. **External clock input power:** Based on our current measurements, the external reference clock input power should be between **+3 dBm and +6 dBm** to obtain a **stable DDS output**. This is the experimentally determined operating range for our current setup, rather than a universal specification for the AD9910.
+
+4. **Differential board installation:** When connecting the differential board to the DDS outputs, first attach the **two edge-mount SMA connectors** to the DDS outputs using **two SMA male-to-male adapters**. Then, while the connectors are still attached and properly aligned, **solder them onto the differential board**. This ensures **proper alignment** and minimizes **mechanical stress on the solder joints**, since the connectors are rigidly coupled through the adapters.
+
+5. **DDS power switch:** Each DDS module has its own power switch. Make sure it is **turned ON** (when a LED is shining) before operating the DDS.
 ### 2.1 AD9910 module and clock
 
 ![AD9910 module and connectors](fig1.png)
