@@ -1,9 +1,10 @@
-"""Mixed-clock GUI. Each enabled DDS chooses INTERNAL or EXTERNAL at initialization."""
+"""AD9910 Main: saved per-DDS clocks, internal-reference correction and sweep."""
 
 from __future__ import annotations
 
 import queue
 import json
+from decimal import Decimal, InvalidOperation
 import shutil
 import subprocess
 import sys
@@ -15,9 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-# Support launching either GUI directly from any working directory.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from frequency_corr import corrected_frequency
+from frequency_corr import (CORRECTION_PATH, corrected_with_coefficients,
+                            fit_channel, corrected_sweep_endpoints)
 
 try:
     import serial
@@ -28,28 +28,44 @@ except ImportError as exc:  # pragma: no cover - gives a useful launch error
 
 BAUD_RATE = 115200
 CHANNEL_COUNT = 20
-MAX_FREQUENCY = 499_999_999
+MAX_FREQUENCY = 499_000_000  # Operator request limit (Hz).
+MAX_PROGRAMMED_FREQUENCY = 499_999_999  # Serial/firmware range stays unchanged.
 INITIAL_FREQUENCY = 100_000_000
 PROGRAMMING_PORT_FQBN = "arduino:sam:arduino_due_x_dbg"
+FREQUENCY_UNITS = {"Hz": 1, "kHz": 1000, "MHz": 1000000}
+TIME_UNITS = {"s": 1000000, "ms": 1000}
+
+
+def scaled_integer(text: str, scale: int, label: str) -> int:
+    try:
+        value = Decimal(text.strip()) * scale
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"{label}: enter a numeric value.") from exc
+    if not value.is_finite() or value != value.to_integral_value():
+        raise ValueError(f"{label}: value must resolve to an integer base unit.")
+    return int(value)
+
+
+def format_scaled(value: int, scale: int) -> str:
+    text = format(Decimal(value) / scale, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 def frequency_in_hz(text: str, unit: str) -> int:
-    """Inputs are whole Hz or whole MHz; the serial protocol always uses Hz."""
-    value = int(text)
-    if unit not in ("Hz", "MHz"):
+    """Accept decimal kHz/MHz while retaining exact 1 Hz resolution."""
+    if unit not in FREQUENCY_UNITS:
         raise ValueError("Unknown frequency unit")
-    hz = value * (1_000_000 if unit == "MHz" else 1)
+    hz = scaled_integer(text, FREQUENCY_UNITS[unit], "Frequency")
     if not 0 <= hz <= MAX_FREQUENCY:
-        raise ValueError("Frequency must be 0..499999999 Hz (0..499 whole MHz)")
+        raise ValueError("GUI frequency must be 0..499 MHz, with minimum resolution 1 Hz.")
     return hz
 
 
 def convert_frequency(text: str, old_unit: str, new_unit: str) -> str:
     hz = frequency_in_hz(text, old_unit)
-    # Integer arithmetic implements half-up rounding, not Python's ties-to-even.
-    value = str((hz + 500_000) // 1_000_000) if new_unit == "MHz" else str(hz)
-    frequency_in_hz(value, new_unit)  # Reject a rounded 500 MHz, above DDS limit.
-    return value
+    if new_unit not in FREQUENCY_UNITS:
+        raise ValueError("Unknown frequency unit")
+    return format_scaled(hz, FREQUENCY_UNITS[new_unit])
 
 
 @dataclass
@@ -61,13 +77,27 @@ class ChannelWidgets:
     widgets: list[tk.Widget]
     frequency_unit: tk.StringVar
     frequency_spin: ttk.Spinbox
-    previous_unit: str = "Hz"
+    previous_unit: str = "MHz"
+
+
+@dataclass
+class SweepState:
+    channel: int
+    start_hz: int
+    end_hz: int
+    interval_us: int
+    steps: int
+    run_id: int | None = None
+    stopping: bool = False
+    program_start_hz: int | None = None
+    program_end_hz: int | None = None
+    requested_known: bool = True
 
 
 class AD9910App:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("AD9910 Mixed-Clock Controller")
+        self.root.title("AD9910 Main Controller")
         self.root.minsize(900, 650)
 
         self.serial_port: serial.Serial | None = None
@@ -77,6 +107,11 @@ class AD9910App:
         self.rx_queue: queue.Queue[str] = queue.Queue()
         self.ready_seen = False
         self.configured_count = 0
+        self.shutter_channel_count = 0
+        self.config_attempt_id = 0
+        self.profile_reset_pending = False
+        self.profile_reset_attempt = 0
+        self.frequency_wheel_remainders: dict[tk.Widget, float] = {}
         self.config_sent = False
         self.pending_initialization = False
         self.connect_attempts = 0
@@ -84,7 +119,12 @@ class AD9910App:
 
         # First-launch defaults; a saved configuration overrides these below.
         self.cli_var = tk.StringVar(value="")
-        self.ino_var = tk.StringVar(value="")
+        self.ino_var = tk.StringVar(value=str(
+            Path(__file__).resolve().parent / "AD9910_Due_Mixed_Ext10MHz" / "AD9910_Due_Mixed_Ext10MHz.ino"
+        ))
+        self.firmware_clock_note_var = tk.StringVar()
+        self.ino_var.trace_add("write", self._update_firmware_clock_note)
+        self._update_firmware_clock_note()
         self.init_status_var = tk.StringVar(value="Select the firmware, port, and DDS count.")
 
         self.port_var = tk.StringVar()
@@ -95,6 +135,28 @@ class AD9910App:
         self.auto_apply_var = tk.BooleanVar(value=False)
         self.connection_var = tk.StringVar(value="Disconnected")
         self.channel_rows: list[ChannelWidgets] = []
+        self.sweep_state: SweepState | None = None
+        self.sweep_after_id: str | None = None
+        self.local_sweep_supported = False
+        self.local_sweep_min_us = 50
+        self.sweep_channel_var = tk.StringVar(value="1")
+        self.sweep_start_var = tk.StringVar(value="100")
+        self.sweep_end_var = tk.StringVar(value="110")
+        self.sweep_unit_var = tk.StringVar(value="MHz")
+        self.sweep_steps_var = tk.StringVar(value="2000")
+        self.sweep_interval_var = tk.StringVar(value="0.05")
+        self.sweep_time_unit_var = tk.StringVar(value="ms")
+        self.sweep_step_unit_var = tk.StringVar(value="kHz")
+        self.sweep_previous_unit = "MHz"
+        self.sweep_previous_time_unit = "ms"
+        self.sweep_summary_var = tk.StringVar()
+        for variable in (self.sweep_start_var, self.sweep_end_var, self.sweep_unit_var,
+                         self.sweep_steps_var, self.sweep_interval_var,
+                         self.sweep_time_unit_var, self.sweep_step_unit_var):
+            variable.trace_add("write", self._update_sweep_summary)
+        self._update_sweep_summary()
+        self.sweep_status_var = tk.StringVar(value="Local sweep requires updated Ext10MHz firmware.")
+        self.sweep_progress_var = tk.DoubleVar(value=0)
 
         self.settings_path = Path(__file__).resolve().parent / "initialization_config.json"
         self.pending_settings = None
@@ -105,6 +167,91 @@ class AD9910App:
         self.root.after(50, self._drain_rx_queue)
         self.root.after(0, self.show_initialization_dialog)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def _unit_combo(self, parent, variable: tk.StringVar, units, width: int = 6) -> ttk.Combobox:
+        combo = ttk.Combobox(parent, textvariable=variable, values=tuple(units), state="readonly", width=width)
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            combo.bind(sequence, self._block_unit_wheel)
+        return combo
+
+    def _bind_frequency_steps(self, widget, variable, unit, on_change=None) -> None:
+        for sequence,direction in (("<Up>",1),("<Down>",-1)):
+            widget.bind(sequence,lambda event,d=direction:
+                self._frequency_key(event,variable,unit,d,on_change))
+        for sequence in ("<MouseWheel>","<Button-4>","<Button-5>"):
+            widget.bind(sequence,lambda event:
+                self._frequency_wheel(event,variable,unit,on_change))
+
+    def _step_frequency_value(self, variable, unit, steps: int) -> bool:
+        try:
+            selected = unit.get()
+            current = frequency_in_hz(variable.get(),selected)
+            scale = FREQUENCY_UNITS[selected]
+        except ValueError as exc:
+            messagebox.showerror("Frequency step",str(exc))
+            return False
+        value = max(0,min(MAX_FREQUENCY,current + steps * scale))
+        if value == current:
+            return False
+        variable.set(format_scaled(value,scale))
+        return True
+
+    def _frequency_key(self, event, variable, unit, direction, on_change) -> str:
+        if event.widget.instate(["disabled"]) or event.widget.instate(["readonly"]):
+            return "break"
+        if self._step_frequency_value(variable,unit,direction) and on_change is not None:
+            on_change()
+        return "break"
+
+    def _frequency_wheel(self, event, variable, unit, on_change) -> str:
+        widget = event.widget
+        if widget.instate(["disabled"]) or widget.instate(["readonly"]):
+            self.frequency_wheel_remainders.pop(widget,None)
+            return self._block_unit_wheel(event)
+        number = getattr(event,"num",None)
+        if number in (4,5):
+            steps = 1 if number == 4 else -1
+        elif sys.platform == "darwin":
+            steps = int(event.delta)
+        else:
+            remainder = self.frequency_wheel_remainders.get(widget,0.0) + event.delta / 120
+            steps = int(remainder)
+            self.frequency_wheel_remainders[widget] = remainder - steps
+        if steps and self._step_frequency_value(variable,unit,steps) and on_change is not None:
+            on_change()
+        return "break"
+
+    def _block_unit_wheel(self, event) -> str:
+        # Unit selectors never cycle on wheel input. Inside the DDS table the
+        # same gesture scrolls the table, including when the selector has focus.
+        widget = event.widget
+        canvas = getattr(self, "dds_canvas", None)
+        while widget is not None:
+            if canvas is not None and widget is canvas:
+                return self._scroll_dds(event)
+            widget = getattr(widget, "master", None)
+        return "break"
+
+    def _scroll_dds(self, event) -> str:
+        number = getattr(event, "num", None)
+        if number in (4, 5):
+            units = -1 if number == 4 else 1
+        elif sys.platform == "darwin":
+            units = -int(event.delta)
+        else:
+            self.dds_wheel_remainder += -event.delta / 120
+            units = int(self.dds_wheel_remainder)
+            self.dds_wheel_remainder -= units
+        if units:
+            self.dds_canvas.yview_scroll(units * 3, "units")
+        return "break"
+
+    def _bind_dds_scroll(self, widget) -> None:
+        tags = widget.bindtags()
+        if self.dds_scroll_tag not in tags:
+            widget.bindtags((tags[0], self.dds_scroll_tag, *tags[1:]))
+        for child in widget.winfo_children():
+            self._bind_dds_scroll(child)
 
     def _build_ui(self) -> None:
         top = ttk.Frame(self.root, padding=10)
@@ -149,9 +296,16 @@ class AD9910App:
             side=tk.RIGHT, padx=5
         )
 
+        self._build_sweep_ui()
+
         table_container = ttk.Frame(self.root, padding=(10, 0))
         table_container.pack(fill=tk.BOTH, expand=True)
-        canvas = tk.Canvas(table_container, highlightthickness=0)
+        canvas = tk.Canvas(table_container, highlightthickness=0, yscrollincrement=20)
+        self.dds_canvas = canvas
+        self.dds_wheel_remainder = 0.0
+        self.dds_scroll_tag = f"DDSScroll{id(self)}"
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind_class(self.dds_scroll_tag, sequence, self._scroll_dds)
         scrollbar = ttk.Scrollbar(table_container, orient=tk.VERTICAL, command=canvas.yview)
         self.table = ttk.Frame(canvas)
         self.table.bind(
@@ -178,6 +332,7 @@ class AD9910App:
 
         for index in range(CHANNEL_COUNT):
             self._create_channel_row(index)
+        self._bind_dds_scroll(table_container)
 
         log_frame = ttk.LabelFrame(self.root, text="Serial log", padding=5)
         log_frame.pack(fill=tk.BOTH, padx=10, pady=10)
@@ -187,9 +342,317 @@ class AD9910App:
         self.log.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
+    def _build_sweep_ui(self) -> None:
+        frame = ttk.LabelFrame(self.root, text="Frequency sweep (Arduino timer, one DDS)", padding=8)
+        frame.pack(fill=tk.X, padx=10, pady=(0, 8))
+        self.sweep_input_widgets: list[tk.Widget] = []
+        ttk.Label(frame, text="DDS:").grid(row=0, column=0, sticky="w")
+        self.sweep_channel_combo = ttk.Combobox(
+            frame, textvariable=self.sweep_channel_var, width=5, state="readonly",
+        )
+        self.sweep_channel_combo.grid(row=0, column=1, padx=(4, 12), sticky="w")
+        self.sweep_input_widgets.append(self.sweep_channel_combo)
+        for column, label, variable in (
+            (2, "Start:", self.sweep_start_var), (4, "End:", self.sweep_end_var),
+        ):
+            ttk.Label(frame, text=label).grid(row=0, column=column, sticky="w")
+            entry = ttk.Entry(frame, textvariable=variable, width=14)
+            entry.grid(row=0, column=column + 1, padx=(4, 12), sticky="w")
+            self._bind_frequency_steps(entry,variable,self.sweep_unit_var)
+            self.sweep_input_widgets.append(entry)
+        units = self._unit_combo(frame, self.sweep_unit_var, FREQUENCY_UNITS)
+        units.grid(row=0, column=6, sticky="w")
+        units.bind("<<ComboboxSelected>>", self.change_sweep_frequency_unit)
+        self.sweep_input_widgets.append(units)
+        ttk.Label(frame, text="Step time:").grid(row=1, column=0, pady=(6, 0), sticky="w")
+        timing = ttk.Frame(frame)
+        timing.grid(row=1, column=1, padx=(4, 12), pady=(6, 0), sticky="w")
+        time_entry = ttk.Entry(timing, textvariable=self.sweep_interval_var, width=8)
+        time_entry.pack(side=tk.LEFT)
+        time_units = self._unit_combo(timing, self.sweep_time_unit_var, TIME_UNITS, width=4)
+        time_units.pack(side=tk.LEFT, padx=(4, 0))
+        time_units.bind("<<ComboboxSelected>>", self.change_sweep_time_unit)
+        ttk.Label(frame, text="Total steps:").grid(row=1, column=2, pady=(6, 0), sticky="w")
+        count_entry = ttk.Entry(frame, textvariable=self.sweep_steps_var, width=12)
+        count_entry.grid(row=1, column=3, padx=(4, 12), pady=(6, 0), sticky="w")
+        self.sweep_input_widgets.extend((time_entry, time_units, count_entry))
+        self.sweep_start_button = ttk.Button(frame, text="Start sweep", command=self.start_sweep)
+        self.sweep_start_button.grid(row=1, column=4, columnspan=2, pady=(6, 0), sticky="w")
+        self.sweep_stop_button = ttk.Button(frame, text="Stop sweep", command=self.stop_sweep)
+        self.sweep_stop_button.grid(row=1, column=6, pady=(6, 0), sticky="w")
+        summary = ttk.Frame(frame)
+        summary.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(6, 0))
+        ttk.Label(summary, textvariable=self.sweep_summary_var, foreground="#205080",
+                  wraplength=650, justify=tk.LEFT).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.sweep_step_unit_combo = self._unit_combo(summary, self.sweep_step_unit_var, ("Hz", "kHz"))
+        self.sweep_step_unit_combo.pack(side=tk.RIGHT)
+        ttk.Label(summary, text="Step unit:").pack(side=tk.RIGHT, padx=(8, 4))
+        ttk.Label(
+            frame, wraplength=850, justify=tk.LEFT,
+            text=("Updated Ext10MHz firmware required. Minimum step time: 0.05 ms; maximum: 1 s. "
+                  "Minimum frequency step: 1 Hz (0.001 kHz). "
+                  "Total steps = timed updates; frequency points = steps + 1. Maximum total time 3600 s. "
+                  "Stop holds the last output. "
+                  "Apply amplitude/open shutter first; starting also applies pending edits."),
+        ).grid(row=3, column=0, columnspan=7, sticky="w", pady=(6, 0))
+        ttk.Label(frame, textvariable=self.sweep_status_var, foreground="#205080", wraplength=750).grid(
+            row=4, column=0, columnspan=6, sticky="w", pady=(6, 0),
+        )
+        ttk.Progressbar(frame, variable=self.sweep_progress_var, maximum=100, length=100).grid(
+            row=4, column=6, sticky="ew", pady=(6, 0),
+        )
+
+    def _read_sweep_parameters(self) -> tuple[int, int, int, int]:
+        start = frequency_in_hz(self.sweep_start_var.get(), self.sweep_unit_var.get())
+        end = frequency_in_hz(self.sweep_end_var.get(), self.sweep_unit_var.get())
+        unit = self.sweep_time_unit_var.get()
+        if unit not in TIME_UNITS:
+            raise ValueError("Select s or ms for step time.")
+        interval = scaled_integer(self.sweep_interval_var.get(), TIME_UNITS[unit], "Step time")
+        try:
+            steps = int(self.sweep_steps_var.get())
+        except ValueError as exc:
+            raise ValueError("Total steps must be an integer.") from exc
+        if start == end:
+            raise ValueError("Start and end frequencies must differ.")
+        if not self.local_sweep_min_us <= interval <= 1000000:
+            raise ValueError(f"Step time must be {self.local_sweep_min_us / 1000:g}..1000 ms (maximum 1 s).")
+        if steps < 1:
+            raise ValueError("Total steps must be a positive integer.")
+        if steps > abs(end - start):
+            raise ValueError("Frequency step must be at least 1 Hz (0.001 kHz); reduce total steps.")
+        if steps * interval > 3600000000:
+            raise ValueError("Calculated total time exceeds 3600 seconds.")
+        return start, end, interval, steps
+
+    def _update_sweep_summary(self, *_args: str) -> None:
+        if self.sweep_state is not None and not self.sweep_state.requested_known:
+            sweep = self.sweep_state
+            self.sweep_summary_var.set(
+                f"Device sweep: programmed {sweep.program_start_hz} to {sweep.program_end_hz} Hz; "
+                "requested endpoints are unknown."
+            )
+            return
+        try:
+            start, end, interval, steps = self._read_sweep_parameters()
+        except ValueError as exc:
+            self.sweep_summary_var.set(f"Sweep calculation: {exc}")
+            return
+        distance = abs(end - start)
+        quotient, remainder = divmod(distance, steps)
+        sign = 1 if end > start else -1
+        unit = self.sweep_step_unit_var.get()
+        scale = FREQUENCY_UNITS[unit]
+        average = (end - start) / steps / scale
+        if remainder:
+            increment = (f"Frequency step (average): {average:+.9g} {unit} "
+                         f"(actual: {sign * quotient / scale:+.9g} or {sign * (quotient + 1) / scale:+.9g} {unit})")
+        else:
+            increment = f"Frequency step: {average:+.9g} {unit}"
+        total_us = interval * steps
+        self.sweep_summary_var.set(
+            f"{increment}\nTotal time: {total_us / 1000000:.12g} s "
+            f"({total_us / 1000:.12g} ms) | Frequency points: {steps + 1:,}"
+        )
+
+    def change_sweep_frequency_unit(self, _event=None) -> None:
+        selected = self.sweep_unit_var.get()
+        try:
+            start = convert_frequency(self.sweep_start_var.get(), self.sweep_previous_unit, selected)
+            end = convert_frequency(self.sweep_end_var.get(), self.sweep_previous_unit, selected)
+        except ValueError as exc:
+            self.sweep_unit_var.set(self.sweep_previous_unit)
+            messagebox.showerror("Frequency conversion", str(exc))
+            return
+        self.sweep_start_var.set(start)
+        self.sweep_end_var.set(end)
+        self.sweep_previous_unit = selected
+        self.frequency_wheel_remainders.clear()
+
+    def change_sweep_time_unit(self, _event=None) -> None:
+        selected = self.sweep_time_unit_var.get()
+        try:
+            microseconds = scaled_integer(self.sweep_interval_var.get(), TIME_UNITS[self.sweep_previous_time_unit], "Step time")
+            value = format_scaled(microseconds, TIME_UNITS[selected])
+        except (ValueError, KeyError) as exc:
+            self.sweep_time_unit_var.set(self.sweep_previous_time_unit)
+            messagebox.showerror("Time conversion", str(exc))
+            return
+        self.sweep_interval_var.set(value)
+        self.sweep_previous_time_unit = selected
+
+    def start_sweep(self) -> None:
+        if self.sweep_state is not None or self.profile_reset_pending:
+            return
+        if not self.serial_port or not self.serial_port.is_open or not self.configured_count:
+            messagebox.showerror("Frequency sweep", "Connect and configure DDS channels first.")
+            return
+        if not self.local_sweep_supported:
+            messagebox.showerror("Frequency sweep", "Upload Ext10MHz firmware with RAW_V1 sweep support.")
+            return
+        try:
+            channel = int(self.sweep_channel_var.get())
+            start, end, interval, steps = self._read_sweep_parameters()
+            if not 1 <= channel <= self.configured_count:
+                raise ValueError("Choose an enabled DDS channel.")
+            k, b = self._calibration_coefficients(channel - 1)
+            program_start, program_end = corrected_sweep_endpoints(
+                start, end, k, b, MAX_PROGRAMMED_FREQUENCY)
+        except (ValueError, OSError, UnicodeError) as exc:
+            messagebox.showerror("Frequency sweep", str(exc))
+            return
+        self.sweep_state = SweepState(channel, start, end, interval, steps,
+            program_start_hz=program_start,program_end_hz=program_end)
+        self.sweep_progress_var.set(0)
+        actual_duration = steps * interval / 1000000
+        self.sweep_status_var.set(f"Starting DDS {channel}: {actual_duration:g} s, {interval / 1000:g} ms/step...")
+        self._set_controls_enabled(True)
+        # One parameter command; no GUI timer sends F/APPLY commands per point.
+        # Firmware receives programmed endpoints only and has no correction model.
+        command = f"SWEEP START {channel} {program_start} {program_end} {interval} {steps}"
+        if not self.send(command):
+            self._finish_local_sweep("Start command failed")
+            return
+        self._cancel_sweep_timeout()
+        self.sweep_after_id = self.root.after(3000, self._local_sweep_timeout)
+
+    def _cancel_sweep_timeout(self) -> None:
+        if self.sweep_after_id is not None:
+            self.root.after_cancel(self.sweep_after_id)
+            self.sweep_after_id = None
+
+    def _local_sweep_timeout(self) -> None:
+        self.sweep_after_id = None
+        if self.sweep_state is not None:
+            self.stop_sweep("No acknowledgement; disconnecting")
+            self.disconnect()
+            self.sweep_status_var.set("No sweep acknowledgement. Reconnect to verify the device state.")
+
+    def _display_sweep_frequency(self, channel: int, frequency: int) -> None:
+        row = self.channel_rows[channel - 1]
+        unit = row.frequency_unit.get()
+        row.frequency.set(format_scaled(frequency, FREQUENCY_UNITS[unit]))
+
+    def _handle_sweep_reply(self, line: str) -> bool:
+        if line.startswith("OK SWEEP START "):
+            if self.sweep_state is not None:
+                fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
+                try:
+                    run_id = int(fields["RUN"])
+                    if run_id <= 0:
+                        raise ValueError("invalid run identifier")
+                except (KeyError, ValueError):
+                    return True  # The pending command timeout handles invalid acknowledgements.
+                self.sweep_state.run_id = run_id
+                if not self.sweep_state.stopping:
+                    self._cancel_sweep_timeout()
+                    self.sweep_status_var.set("Sweep running on Arduino; waiting for progress...")
+            return True
+        if line == "OK SWEEP STOP":
+            return True  # Wait for the accompanying final frequency/status report.
+        if not line.startswith("DATA SWEEP "):
+            return False
+        try:
+            fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
+            result = fields["STATE"]
+            run_id = int(fields["RUN"])
+            channel = int(fields["CH"])
+            index, steps = int(fields["INDEX"]), int(fields["STEPS"])
+            interval = int(fields["STEP_US"])
+            frequency = int(fields["F"])
+            if not 1 <= channel <= CHANNEL_COUNT or not 0 <= frequency <= MAX_PROGRAMMED_FREQUENCY:
+                raise ValueError("invalid frequency/channel")
+            if result == "IDLE":
+                if self.sweep_state is not None and self.sweep_state.stopping:
+                    self._finish_local_sweep("Device idle")
+                return True
+            if steps <= 0 or not 0 <= index <= steps or not 50 <= interval <= 1000000:
+                raise ValueError("invalid sweep progress")
+            program_start, program_end = int(fields["START_HZ"]), int(fields["END_HZ"])
+            if (run_id <= 0 or not 0 <= program_start <= MAX_PROGRAMMED_FREQUENCY
+                    or not 0 <= program_end <= MAX_PROGRAMMED_FREQUENCY
+                    or program_start == program_end):
+                raise ValueError("invalid programmed endpoints")
+            direction = 1 if program_end > program_start else -1
+            expected = program_start + direction * (abs(program_end-program_start) * index // steps)
+            if frequency != expected:
+                raise ValueError("frequency does not match the programmed sweep")
+            if self.sweep_state is None:
+                if result != "RUNNING" or not self.local_sweep_supported:
+                    return True
+                # An autonomous sweep can still be running when a GUI reconnects.
+                self.sweep_state = SweepState(
+                    channel, program_start, program_end, interval, steps, run_id,
+                    program_start_hz=program_start,program_end_hz=program_end,requested_known=False,
+                )
+                self.sweep_channel_var.set(str(channel))
+                self._update_sweep_summary()
+                self._set_controls_enabled(bool(self.configured_count))
+            sweep = self.sweep_state
+            if (sweep.run_id != run_id or sweep.channel != channel or sweep.steps != steps
+                    or sweep.interval_us != interval
+                    or (sweep.program_start_hz is not None and sweep.program_start_hz != program_start)
+                    or (sweep.program_end_hz is not None and sweep.program_end_hz != program_end)):
+                return True  # Ignore delayed reports from another run.
+            if result not in ("RUNNING", "DONE", "STOPPED", "OVERRUN"):
+                raise ValueError("unknown sweep state")
+        except (KeyError, ValueError):
+            self._append_log(f"# Invalid sweep report: {line}")
+            return True
+        if sweep.requested_known:
+            direction = 1 if sweep.end_hz > sweep.start_hz else -1
+            requested = sweep.start_hz + direction * (abs(sweep.end_hz-sweep.start_hz) * index // steps)
+            self._display_sweep_frequency(channel, requested)
+            display = f"requested grid {requested} Hz; programmed {frequency} Hz"
+        else:
+            display = f"programmed {frequency} Hz; requested endpoints unknown"
+        self.sweep_progress_var.set(index / steps * 100)
+        if result == "RUNNING":
+            if not sweep.stopping:
+                self.sweep_status_var.set(
+                    f"DDS {channel}: {display} | {index}/{steps} steps, {interval / 1000:g} ms/step"
+                )
+        else:
+            if result == "DONE":
+                self.sweep_progress_var.set(100)
+            message = {"DONE": "Completed", "STOPPED": "Stopped", "OVERRUN": "Timing overrun: increase step interval"}[result]
+            self._finish_local_sweep(f"DDS {channel}: {message}; {display}")
+            if result == "OVERRUN":
+                messagebox.showerror("Sweep stopped", message)
+        return True
+
+    def _finish_local_sweep(self, message: str) -> None:
+        self._cancel_sweep_timeout()
+        self.sweep_state = None
+        self._update_sweep_summary()
+        self.sweep_status_var.set(message)
+        self._append_log(f"# {message}")
+        self._set_controls_enabled(bool(self.configured_count))
+
+    def stop_sweep(self, reason: str = "Stopped") -> None:
+        sweep = self.sweep_state
+        if sweep is None:
+            return
+        if not sweep.stopping:
+            try:
+                self._write_line("SWEEP STOP")
+            except serial.SerialException as exc:
+                self._finish_local_sweep(f"Stop command failed: {exc}")
+                return
+            sweep.stopping = True
+            self._set_controls_enabled(bool(self.configured_count))
+        self._cancel_sweep_timeout()
+        if reason != "Stopped":
+            # Lifecycle operations send STOP before RESET/CONFIG/shutter closure.
+            self._finish_local_sweep(reason)
+        else:
+            self.sweep_status_var.set("Stopping on Arduino; waiting for final frequency...")
+            self.sweep_after_id = self.root.after(3000, self._local_sweep_timeout)
+
+
     def _create_channel_row(self, index: int) -> None:
         row = index + 1
-        frequency = tk.StringVar(value=str(INITIAL_FREQUENCY))
+        frequency = tk.StringVar(value=format_scaled(INITIAL_FREQUENCY, FREQUENCY_UNITS["MHz"]))
         amplitude = tk.StringVar(value="0")
         phase = tk.StringVar(value="0")
         shutter = tk.BooleanVar(value=False)
@@ -204,16 +667,15 @@ class AD9910App:
         # Native spinbox arrows repeat while held; values do not wrap at limits.
         frequency_entry = ttk.Spinbox(
             frequency_frame, textvariable=frequency, justify=tk.RIGHT,
-            from_=0, to=MAX_FREQUENCY, increment=1, format="%.0f",
+            from_=0, to=MAX_FREQUENCY / 1000000, increment=1, format="%.6f",
             command=lambda ch=index: self._arrow_changed(ch),
         )
         frequency_entry.grid(row=0, column=0, sticky="ew")
         frequency_entry.bind("<Return>", lambda _event, ch=index: self.stage_channel(ch))
-        unit = tk.StringVar(value="Hz")
-        unit_selector = ttk.Combobox(
-            frequency_frame, textvariable=unit, values=("Hz", "MHz"),
-            state="readonly", width=5,
-        )
+        unit = tk.StringVar(value="MHz")
+        self._bind_frequency_steps(frequency_entry,frequency,unit,
+            lambda ch=index: self._arrow_changed(ch))
+        unit_selector = self._unit_combo(frequency_frame, unit, FREQUENCY_UNITS, width=5)
         unit_selector.grid(row=0, column=1, padx=(4, 0))
         unit_selector.bind("<<ComboboxSelected>>", lambda _event, ch=index: self.change_frequency_unit(ch))
         widgets.extend((frequency_entry, unit_selector))
@@ -262,8 +724,11 @@ class AD9910App:
         row.frequency.set(value)
         row.previous_unit = selected
         row.frequency_spin.configure(
-            to=MAX_FREQUENCY // 1_000_000 if selected == "MHz" else MAX_FREQUENCY
+            to=MAX_FREQUENCY / FREQUENCY_UNITS[selected],
+            increment=1,
+            format={"Hz": "%.0f", "kHz": "%.3f", "MHz": "%.6f"}[selected],
         )
+        self.frequency_wheel_remainders.clear()
 
 
     def _settings_snapshot(self) -> dict:
@@ -287,17 +752,26 @@ class AD9910App:
                                   ("port", self.port_var)):
                 value = data.get(key)
                 if isinstance(value, str) and value.strip():
+                    if key == "firmware_path":
+                        saved_path = Path(value)
+                        if (saved_path.name.lower() == "ad9910_due_multi.ino"
+                                or any(part.lower() in ("ad9910_gui", "ad9910_gui_mixedclock")
+                                       for part in saved_path.parts)):
+                            # Migrate old folder paths and protocol-2 settings
+                            # to the matching firmware bundled with Main.
+                            continue
                     variable.set(value)
             count = data.get("dds_count")
             if type(count) is int and 1 <= count <= CHANNEL_COUNT:
                 self.count_var.set(count)
-            modes = data.get("clock_modes", [])
-            if isinstance(modes, list):
+            modes = data.get("clock_modes")
+            if modes is not None:
+                if (not isinstance(modes, list) or not 1 <= len(modes) <= CHANNEL_COUNT
+                        or any(mode not in ("INTERNAL", "EXTERNAL") for mode in modes)):
+                    raise ValueError("Saved clock_modes must contain INTERNAL or EXTERNAL selections.")
                 for variable, mode in zip(self.clock_vars, modes):
-                    if mode in ("INTERNAL", "EXTERNAL"):
-                        variable.set(mode)
-            # Units and Auto apply are session-only: always start in Hz / off.
-            # Ignore these fields if present in a config saved by an older GUI.
+                    variable.set(mode)
+            # Clock choices are restored; output values and units are session-only.
         except FileNotFoundError:
             pass
         except (OSError, ValueError, TypeError) as exc:
@@ -336,7 +810,20 @@ class AD9910App:
         if hasattr(self, "init_port_combo") and self.init_port_combo.winfo_exists():
             self.init_port_combo["values"] = ports
 
+    def _update_firmware_clock_note(self, *_args: str) -> None:
+        filename = Path(self.ino_var.get().strip()).name.lower()
+        if filename == "ad9910_due_mixed_ext10mhz.ino":
+            note = "Primary firmware: INTERNAL 40 MHz + PLL x25; EXTERNAL 10 MHz + PLL x100. Clock choices are restored from config."
+        elif filename == "ad9910_due_mixed.ino":
+            note = "Selected firmware: original - EXTERNAL requires 1 GHz; PLL disabled."
+        elif filename:
+            note = "Other firmware selected: check its EXTERNAL reference clock requirements."
+        else:
+            note = "Select a firmware file to see its EXTERNAL reference clock requirements."
+        self.firmware_clock_note_var.set(note)
+
     def show_initialization_dialog(self) -> None:
+        self.stop_sweep()
         if self.initializer and self.initializer.winfo_exists():
             self.initializer.lift()
             self.initializer.focus_force()
@@ -395,15 +882,27 @@ class AD9910App:
                 state="readonly", width=16,
             ).grid(row=index % 10, column=column + 1, padx=8, pady=1)
 
+        clock_help = ttk.Frame(frame)
+        clock_help.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 4))
         ttk.Label(
-            frame,
+            clock_help, textvariable=self.firmware_clock_note_var,
+            foreground="#205080", wraplength=650, justify=tk.LEFT,
+        ).pack(anchor="w", pady=(0, 6))
+        ttk.Label(
+            clock_help,
             text=(
                 "Target: Arduino Due (Programming Port)\n"
-                "INTERNAL: 40 MHz reference + PLL x25.\n"
-                "EXTERNAL: direct 1 GHz reference; PLL disabled.\n"
+                "INTERNAL: module 40 MHz reference + PLL x25.\n"
+                "Optional EXTERNAL: 10 MHz reference + PLL x100 (Ext10MHz firmware).\n"
+                "Legacy AD9910_Due_Mixed.ino: EXTERNAL requires direct 1 GHz.\n"
+                "SYSCLK is 1 GHz. Match each module's physical clock setup.\n"
+                "Saved clock choices are restored. Frequency correction: INTERNAL only; EXTERNAL bypasses it.\n"
+                "GUI limit: 499 MHz. Serial/programmed limit: 499,999,999 Hz.\n"
+                "Arduino-timed sweep: updated Ext10MHz firmware, minimum step time 0.05 ms.\n"
                 "Initialization: F=100 MHz, A=0, P=0; enabled Internal Shutters open."
             ),
-        ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 4))
+            wraplength=650, justify=tk.LEFT,
+        ).pack(anchor="w")
         ttk.Label(frame, textvariable=self.init_status_var, foreground="#205080").grid(
             row=6, column=0, columnspan=3, sticky="w", pady=4
         )
@@ -583,6 +1082,7 @@ class AD9910App:
             messagebox.showerror("Connection failed", str(exc))
             return
         self.serial_port = connection
+        self.local_sweep_supported = False
         self.connect_attempts = 0
         self.ready_seen = False
         self.configured_count = 0
@@ -603,9 +1103,10 @@ class AD9910App:
             self.send("HELLO")
 
     def disconnect(self) -> None:
+        self.stop_sweep("Disconnected")
         # Best effort safety action before closing the transport.
         if self.serial_port and self.serial_port.is_open:
-            for number in range(1, self.configured_count + 1):
+            for number in range(1, max(self.configured_count, self.shutter_channel_count) + 1):
                 try:
                     self._write_line(f"SHUTTER {number} 0", log=False)
                 except serial.SerialException:
@@ -619,7 +1120,10 @@ class AD9910App:
             except serial.SerialException:
                 pass
         self.configured_count = 0
+        self.shutter_channel_count = 0
+        self.profile_reset_pending = False
         self.ready_seen = False
+        self.local_sweep_supported = False
         self.connection_var.set("Disconnected")
         self.connect_button.configure(text="Connect")
         self._set_controls_enabled(False)
@@ -649,6 +1153,8 @@ class AD9910App:
     def _handle_received_line(self, line: str) -> None:
         if not line:
             return
+        if self._handle_sweep_reply(line):
+            return
         self._append_log(f"< {line}")
         if line.startswith("# SERIAL_ERROR"):
             was_initializing = self.pending_initialization
@@ -659,37 +1165,61 @@ class AD9910App:
                 messagebox.showerror("Serial connection", line)
             return
         if line.startswith("READY") or line.startswith("OK HELLO"):
+            if line.startswith("READY"):
+                self.stop_sweep("Stopped: firmware restarted")
+                self.configured_count = 0
+                self.ready_seen = False
+                self.active_map = ""
+                self.shutter_channel_count = 0
+                self.profile_reset_pending = False
+                self.config_sent = False
+                self._set_controls_enabled(False)
             # Reject the older global-clock firmware before configuring hardware.
             if "AD9910_DUE_MIXED" not in line or "PROTOCOL=3" not in line:
                 if self.pending_initialization:
                     self._initialization_failed("Select the mixed-clock PROTOCOL=3 firmware.")
                 return
+            fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
+            self.local_sweep_supported = (fields.get("SWEEP") == "LOCAL"
+                and fields.get("SWEEP_FORMAT") == "RAW_V1")
+            try:
+                self.local_sweep_min_us = max(50, int(fields.get("MIN_STEP_US", "50")))
+            except ValueError:
+                self.local_sweep_supported = False
+            self._update_sweep_summary()
+            if self.sweep_state is None:
+                self.sweep_status_var.set("Arduino-timed sweep ready." if self.local_sweep_supported
+                                          else "Local sweep requires Ext10MHz RAW_V1 firmware.")
             if not self.ready_seen:
                 self.ready_seen = True
                 self.connection_var.set("Connected; configure DDS count")
                 self.configure_button.configure(state=tk.NORMAL)
                 self.count_spin.configure(state=tk.NORMAL)
                 self.send("HELLO") if line.startswith("READY") else None
+            self._set_controls_enabled(bool(self.configured_count))
             if self.pending_initialization and not self.config_sent:
                 self.init_status_var.set("Firmware ready; configuring DDS channels...")
-                self.config_sent = self.send(
-                    f"CONFIG {len(self.requested_map)} {self.requested_map}"
-                )
-                self.root.after(5000, self._config_timeout)
+                self._send_configuration()
         elif line.startswith("OK CONFIG"):
+            self.stop_sweep("Stopped: DDS configuration changed")
             fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
-            if fields.get("CLOCKS") != self.requested_map:
-                self.connection_var.set("Clock confirmation mismatch; configuration rejected")
-                if self.pending_initialization:
-                    self._initialization_failed("Firmware did not confirm the requested clock map.")
+            try:
+                count = int(fields.get("ACTIVE", "0"))
+            except ValueError:
+                count = 0
+            if (not self.requested_map or fields.get("CLOCKS") != self.requested_map
+                    or count != len(self.requested_map) or not 1 <= count <= CHANNEL_COUNT):
+                self._configuration_failed("Firmware did not confirm the requested clock map/count.")
                 return
             self.active_map = fields["CLOCKS"]
-            self.configured_count = int(fields["ACTIVE"])
+            self.configured_count = count
+            self.shutter_channel_count = count
+            self.config_sent = False
             self._save_settings()
             self._reset_gui_values()
             self._set_controls_enabled(True)
             self.connection_var.set(
-                f"Ready: DDS 1-{self.configured_count}; clocks={self.active_map}"
+                f"Ready: DDS 1-{self.configured_count}; clocks={self.active_map}; correction: I only"
             )
             if self.pending_initialization:
                 self.pending_initialization = False
@@ -697,8 +1227,16 @@ class AD9910App:
                 self.init_status_var.set("Initialization complete.")
                 self._close_initializer()
         elif line.startswith("OK RESET"):
+            self.profile_reset_pending = False
+            if self.sweep_state is not None:
+                self._finish_local_sweep("Stopped: DDS reset")
             self._reset_gui_values()
+            self._set_controls_enabled(bool(self.configured_count))
         elif line.startswith("ERR"):
+            self.stop_sweep(f"Stopped: {line}")
+            if self.config_sent or self.profile_reset_pending:
+                self._configuration_failed(line)
+                return
             self.connection_var.set(line)
             if self.pending_initialization:
                 self.pending_initialization = False
@@ -725,15 +1263,32 @@ class AD9910App:
             messagebox.showerror("Serial write failed", str(exc))
             return False
 
-    def _config_timeout(self) -> None:
-        if self.pending_initialization and self.config_sent:
-            self._initialization_failed("No CONFIG acknowledgement within 5 seconds. See serial log.")
+    def _config_timeout(self, attempt: int | None = None) -> None:
+        if self.config_sent and (attempt is None or attempt == self.config_attempt_id):
+            self._configuration_failed("No CONFIG acknowledgement within 5 seconds. Retry Configure.")
+
+    def _configuration_failed(self, message: str) -> None:
+        self.profile_reset_pending = False
+        self.config_sent = False
+        self.pending_settings = None
+        self.pending_initialization = False
+        self.configured_count = 0
+        self.active_map = ""
+        self.connection_var.set(message)
+        self.init_status_var.set(message)
+        self._append_log(f"# {message}")
+        self._set_controls_enabled(False)
+        if self.initializer and self.initializer.winfo_exists():
+            self.initialize_button.configure(state=tk.NORMAL)
 
     def _clock_map(self, count: int) -> str:
         """Encode user-visible choices into one atomic CONFIG command."""
         return "".join("I" if v.get() == "INTERNAL" else "E" for v in self.clock_vars[:count])
 
     def configure_channels(self) -> None:
+        if self.config_sent or self.profile_reset_pending:
+            return
+        self.stop_sweep("Stopped for configuration")
         try:
             count = int(self.count_var.get())
         except (ValueError, tk.TclError):
@@ -744,10 +1299,35 @@ class AD9910App:
             return
         # CONFIG closes all shutters, resets every DDS, initializes the selected
         # prefix to F=100 MHz/A=0/P=0, then opens their Internal Shutters.
-        self._set_controls_enabled(False)
         self.requested_map = self._clock_map(count)
         self.pending_settings = self._settings_snapshot()
-        self.send(f"CONFIG {count} {self.requested_map}")
+        self._send_configuration()
+
+    def _send_configuration(self) -> None:
+        # A failed write can leave the previous hardware configuration active.
+        # Retain shutdown targets while blocking frequency edits until ACK.
+        self.shutter_channel_count = max(self.shutter_channel_count,
+                                         self.configured_count, len(self.requested_map))
+        self.configured_count = 0
+        self.active_map = ""
+        self._set_controls_enabled(False)
+        self.config_attempt_id += 1
+        self.config_sent = self.send(f"CONFIG {len(self.requested_map)} {self.requested_map}")
+        if self.config_sent:
+            attempt = self.config_attempt_id
+            self.root.after(5000, lambda: self._config_timeout(attempt))
+        else:
+            self._configuration_failed("CONFIG write failed; retry or close shutters.")
+
+    def _calibration_coefficients(self, index: int) -> tuple[float, float]:
+        if not 0 <= index < self.configured_count or len(self.active_map) != self.configured_count:
+            raise ValueError("Wait for successful clock configuration before setting frequency.")
+        mode = self.active_map[index]
+        if mode == "E":
+            return 0.0, 0.0
+        if mode != "I":
+            raise ValueError("Firmware clock mode is not confirmed.")
+        return fit_channel(index + 1, CORRECTION_PATH)
 
     def _validated_values(self, index: int) -> tuple[int, float, float] | None:
         row = self.channel_rows[index]
@@ -758,20 +1338,25 @@ class AD9910App:
         except ValueError:
             messagebox.showerror("Invalid value", f"DDS {index + 1}: enter numeric values.")
             return None
-        try:
-            frequency = corrected_frequency(frequency, index + 1, MAX_FREQUENCY)
-        except (ValueError, OSError, UnicodeError) as exc:
-            messagebox.showerror("Frequency correction failed", f"DDS {index + 1}: {exc}")
-            return None
         if not 0.0 <= amplitude <= 1.0:
             messagebox.showerror("Invalid amplitude", f"DDS {index + 1}: use 0..1.")
             return None
         if not 0.0 <= phase < 360.0:
             messagebox.showerror("Invalid phase", f"DDS {index + 1}: use 0..359.999999 degrees.")
             return None
+        try:
+            # Editable selectors may differ from the last configured hardware.
+            k, b = self._calibration_coefficients(index)
+            if self.active_map[index] == "I":
+                frequency = corrected_with_coefficients(frequency, k, b, MAX_PROGRAMMED_FREQUENCY)
+        except (ValueError, OSError, UnicodeError) as exc:
+            messagebox.showerror("Frequency correction failed", f"DDS {index + 1}: {exc}")
+            return None
         return frequency, amplitude, phase
 
     def stage_channel(self, index: int, *, apply_if_enabled: bool = True) -> bool:
+        if self.sweep_state is not None or self.profile_reset_pending:
+            return False
         if index >= self.configured_count:
             return False
         values = self._validated_values(index)
@@ -813,27 +1398,46 @@ class AD9910App:
             self.channel_rows[index].shutter.set(not bool(value))
 
     def close_all_shutters(self) -> None:
-        for index in range(self.configured_count):
+        self.stop_sweep()
+        for index in range(max(self.configured_count, self.shutter_channel_count)):
             self.channel_rows[index].shutter.set(False)
             if not self.send(f"SHUTTER {index + 1} 0"):
                 break
 
     def reset_firmware(self) -> None:
-        self.send("RESET")
+        if self.profile_reset_pending or self.config_sent:
+            return
+        self.shutter_channel_count = max(self.shutter_channel_count,self.configured_count)
+        self.profile_reset_pending = True
+        self.profile_reset_attempt += 1
+        self.stop_sweep()
+        self._set_controls_enabled(bool(self.configured_count))
+        if not self.send("RESET"):
+            self._configuration_failed("RESET write failed; configure again before editing profiles.")
+        else:
+            attempt = self.profile_reset_attempt
+            self.root.after(5000,lambda: self._reset_timeout(attempt))
+
+    def _reset_timeout(self, attempt: int) -> None:
+        if self.profile_reset_pending and attempt == self.profile_reset_attempt:
+            self._configuration_failed("No RESET acknowledgement; configure again before editing profiles.")
 
     def _reset_gui_values(self) -> None:
+        self.frequency_wheel_remainders.clear()
         for index, row in enumerate(self.channel_rows):
-            row.frequency.set(str(INITIAL_FREQUENCY // 1_000_000)
-                              if row.frequency_unit.get() == "MHz" else str(INITIAL_FREQUENCY))
+            row.frequency.set(format_scaled(INITIAL_FREQUENCY, FREQUENCY_UNITS[row.frequency_unit.get()]))
             row.amplitude.set("0")
             row.phase.set("0")
             row.shutter.set(index < self.configured_count)
 
     def _set_controls_enabled(self, configured: bool) -> None:
         connected = bool(self.serial_port and self.serial_port.is_open)
-        self.configure_button.configure(state=tk.NORMAL if connected and self.ready_seen else tk.DISABLED)
-        self.count_spin.configure(state=tk.NORMAL if connected and self.ready_seen else tk.DISABLED)
-        common_state = tk.NORMAL if connected and configured else tk.DISABLED
+        sweeping = self.sweep_state is not None
+        editable = connected and configured and not sweeping and not self.profile_reset_pending
+        config_state = tk.NORMAL if connected and self.ready_seen and not sweeping and not self.profile_reset_pending else tk.DISABLED
+        self.configure_button.configure(state=config_state)
+        self.count_spin.configure(state=config_state)
+        common_state = tk.NORMAL if connected and configured and not self.profile_reset_pending else tk.DISABLED
         for button in (
             self.stage_all_button,
             self.apply_button,
@@ -842,10 +1446,24 @@ class AD9910App:
             self.close_all_button,
             self.auto_check,
         ):
+            button.configure(state=tk.NORMAL if editable else tk.DISABLED)
+        for button in (self.reset_button, self.close_all_button):
             button.configure(state=common_state)
+        self.close_all_button.configure(state=tk.NORMAL if connected and
+            max(self.configured_count, self.shutter_channel_count) else tk.DISABLED)
+        self.sweep_channel_combo.configure(values=tuple(str(ch) for ch in range(1, self.configured_count + 1)))
+        if not sweeping and self.sweep_channel_var.get() not in self.sweep_channel_combo["values"]:
+            self.sweep_channel_var.set("1")
+        for widget in self.sweep_input_widgets:
+            sweep_editable = editable and self.local_sweep_supported
+            widget.configure(state="readonly" if sweep_editable and isinstance(widget, ttk.Combobox)
+                             else tk.NORMAL if sweep_editable else tk.DISABLED)
+        self.sweep_start_button.configure(state=tk.NORMAL if editable and self.local_sweep_supported else tk.DISABLED)
+        self.sweep_stop_button.configure(state=tk.NORMAL if connected and sweeping and not self.sweep_state.stopping else tk.DISABLED)
         for index, row in enumerate(self.channel_rows):
-            state = tk.NORMAL if connected and configured and index < self.configured_count else tk.DISABLED
             for widget in row.widgets:
+                can_edit = not sweeping or isinstance(widget, ttk.Checkbutton)
+                state = tk.NORMAL if connected and configured and not self.profile_reset_pending and index < self.configured_count and can_edit else tk.DISABLED
                 widget.configure(state="readonly" if isinstance(widget, ttk.Combobox)
                                  and state == tk.NORMAL else state)
 

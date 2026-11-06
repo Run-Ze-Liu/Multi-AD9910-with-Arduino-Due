@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "cli_path": "D:/86178/Arduino IDE/resources/app/lib/backend/resources/arduino-cli.exe",
+  "firmware_path": "E:/research/intern/XilinxProjects/Ardino-AD9910/AD9910_Main/AD9910_Due_Mixed_Ext10MHz/AD9910_Due_Mixed_Ext10MHz.ino",
+  "port": "COM7",
+  "dds_count": 4,
+  "clock_modes": [
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL",
+    "INTERNAL"
+  ]
+}
