@@ -13,7 +13,7 @@ Project: [DDS_Arduino_AD9910](https://github.com/TrappedIonRice/DDS_Arduino_AD99
 | Serial and programmed frequency | 0 to 499999999 Hz, including the upper limit; unchanged from the earlier protocol |
 | Internal frequency correction | Applied only to channels that the firmware has confirmed as INTERNAL |
 | External frequency correction | Off; the GUI does not read the calibration file |
-| Amplitude | 0 to 1 on the DDS amplitude scale (ASF); this is not a calibrated RF power setting |
+| Amplitude | 0 to 16383, the 14-bit DDS amplitude scale factor (ASF); the GUI also accepts the same setting as 0 to 100 % of full scale. This is not a calibrated RF power setting |
 | Phase | 0 degrees or greater, and less than 360 degrees |
 | Enabled channels | DDS 1 through N, where N = 1…20 |
 | Clock selection | Set per DDS and restored from the last successful configuration |
@@ -130,6 +130,7 @@ If the matching firmware is already installed, close Initialization and click Co
 | Control | Behavior |
 | --- | --- |
 | Frequency + Hz/kHz/MHz | Requested frequency; starts in MHz; unit changes keep the exact Hz value |
+| Amplitude + ASF/% | 14-bit scale factor from 0 to 16383, or the same setting as 0 to 100 % of full scale; not a calibrated RF power setting |
 | Set / Enter | Check one row and write its frequency, amplitude and phase to the DDS buffers |
 | Set all | Write all enabled rows to the buffers; apply them if Auto apply is on |
 | APPLY ALL | Resend all enabled GUI rows, then issue one shared IO_UPDATE |
@@ -141,7 +142,9 @@ If the matching firmware is already installed, close Initialization and click Co
 
 Changing units keeps the exact frequency: 100000001 Hz = 100000.001 kHz = 100.000001 MHz. Click the unit list to choose a unit. The mouse wheel does not change units.
 
-Over a frequency input, one wheel notch or Up/Down key press changes the value by 1 of the selected unit: 1 MHz, 1 kHz or 1 Hz. The DDS spinbox arrows use the same step. The fractional part is kept, and wheel/key changes stop at 0 and 499 MHz. This also works for sweep start/end inputs; editing those values only changes the sweep settings. For DDS rows, Auto apply controls whether a step is sent and applied. Over other parts of the DDS table, including unit selectors, the wheel scrolls the channel list. You can also use the scrollbar.
+Amplitude switches between raw ASF and percent of full scale. ASF is the value the firmware programs, 0 to 16383, and percent is the same setting scaled to 0 to 100 %. Percent accepts decimals; conversion rounds to the nearest ASF, and 100 % is exactly 16383. The unit chooses how the value is displayed and read, not how it is sent: the GUI always programs an integer ASF.
+
+Over a frequency input, one wheel notch or Up/Down key press changes the value by 1 of the selected unit: 1 MHz, 1 kHz or 1 Hz. The DDS spinbox arrows use the same step. The fractional part is kept, and wheel/key changes stop at 0 and 499 MHz. This also works for sweep start/end inputs; editing those values only changes the sweep settings. For DDS rows, Auto apply controls whether a step is sent and applied. Over an amplitude input, the Up/Down keys step by 1 of the selected amplitude unit: 1 ASF or 1 %. Over other parts of the DDS table, including unit selectors, the wheel scrolls the channel list. You can also use the scrollbar.
 
 Typing a value does not send it. With Auto apply off, Set writes the DDS buffers. A later shared IO_UPDATE can apply all values already in those buffers. APPLY ALL resends every enabled row before the update. Set all and APPLY ALL stop at the first invalid row. Earlier rows may already be buffered, but the GUI does not send the final update. Fix the input and try again.
 
@@ -257,7 +260,7 @@ For 100 to 110 MHz, a 0.05 ms step time and N=2000 give a nominal step of +5 kHz
 
 ### 7.1 Data flow
 
-1. The GUI checks the channel, requested endpoints, time, count and confirmed clock mode.
+1. The GUI checks the channel, requested endpoints, time, count and confirmed clock mode. Set the amplitude and APPLY before starting.
 2. For INTERNAL, it reads the CSV once, fits k/b and corrects only the two endpoints with the piecewise method. For EXTERNAL, it keeps the endpoints unchanged without reading the file.
 3. It checks the programmed endpoints against the serial limit, then sends `SWEEP START <dds> <programStartHz> <programEndHz> <stepUs> <steps>`.
 4. Arduino applies the first endpoint immediately. TC6 (TC2 channel 0) then triggers N updates. The timer runs at 42 MHz, with RC = 42 times stepUs on the 84 MHz Due.
@@ -293,7 +296,7 @@ During a sweep, manual F/A/P/APPLY edits are disabled in the GUI and rejected by
 
 The accepted minimum is still 50 microseconds. This does not guarantee RF settling, jitter or a reliable period on every setup. If a write runs into the next timer period, firmware stops with OVERRUN and keeps the last output. Increase step time if needed and measure IO_UPDATE/RF timing. The Due core turns the requested 10 MHz SPI clock into about 9.33 MHz; the legacy sketch requests 2 MHz.
 
-A local sweep runs without receiving each point from the computer. Unplugging USB does not send Stop; reset or power loss can interrupt operation separately. See [LOCAL_SWEEP.md](LOCAL_SWEEP.md) for the Chinese guide.
+A local sweep runs without receiving each point from the computer. Unplugging USB does not send Stop; reset or power loss can interrupt operation separately.
 
 ## 8. Serial and register reference
 
@@ -323,6 +326,8 @@ DATA SWEEP STATE=RUNNING RUN=1 CH=1 START_HZ=100000010 END_HZ=110000010 INDEX=1 
 ```
 
 The final states are DONE, STOPPED and OVERRUN. The primary sketch includes `SWEEP=LOCAL SWEEP_FORMAT=RAW_V1 MIN_STEP_US=50` in HELLO/READY. New GUI versions enable sweep only with RAW_V1. Firmware strictly rejects the old extra k/b arguments instead of ignoring them. Older coefficient-based sweep firmware remains usable for manual control, but its sweep is disabled by the new GUI. The legacy direct-1-GHz sketch still has no local sweep support. Use matching RAW_V1 primary firmware. If RAW_V1 is already installed, changing this GUI correction formula does not require another firmware upload.
+
+Backups made before this update are kept in the project root `backups/`. The update keeps your existing calibration table and initialization config; the repository samples do not overwrite measured data.
 
 | Register/clock | Value |
 | --- | --- |

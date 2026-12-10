@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import queue
 import json
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import shutil
 import subprocess
 import sys
@@ -30,10 +30,12 @@ BAUD_RATE = 115200
 CHANNEL_COUNT = 20
 MAX_FREQUENCY = 499_000_000  # Operator request limit (Hz).
 MAX_PROGRAMMED_FREQUENCY = 499_999_999  # Serial/firmware range stays unchanged.
+MAX_AMPLITUDE_ASF = 16383  # 14-bit amplitude scale factor: 0 .. 2^N_am - 1.
 INITIAL_FREQUENCY = 100_000_000
 PROGRAMMING_PORT_FQBN = "arduino:sam:arduino_due_x_dbg"
 FREQUENCY_UNITS = {"Hz": 1, "kHz": 1000, "MHz": 1000000}
 TIME_UNITS = {"s": 1000000, "ms": 1000}
+AMPLITUDE_UNITS = ("ASF", "%")
 
 
 def scaled_integer(text: str, scale: int, label: str) -> int:
@@ -68,6 +70,51 @@ def convert_frequency(text: str, old_unit: str, new_unit: str) -> str:
     return format_scaled(hz, FREQUENCY_UNITS[new_unit])
 
 
+def amplitude_in_asf(text: str, unit: str) -> int:
+    """Convert an amplitude entered in ASF or percent into the 14-bit ASF."""
+    if unit == "ASF":
+        asf = scaled_integer(text, 1, "Amplitude")
+        if not 0 <= asf <= MAX_AMPLITUDE_ASF:
+            raise ValueError(f"Amplitude must be 0..{MAX_AMPLITUDE_ASF} ASF.")
+        return asf
+    if unit != "%":
+        raise ValueError("Unknown amplitude unit")
+    try:
+        percent = Decimal(text.strip())
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError("Amplitude: enter a numeric value.") from exc
+    if not percent.is_finite() or not 0 <= percent <= 100:
+        raise ValueError("Amplitude must be 0..100 %.")
+    return int((percent * MAX_AMPLITUDE_ASF / 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
+def format_amplitude(asf: int, unit: str) -> str:
+    """Display one ASF value in the selected unit, without trailing zeros."""
+    if unit == "ASF":
+        return str(asf)
+    if unit != "%":
+        raise ValueError("Unknown amplitude unit")
+    percent = (Decimal(asf) * 100 / MAX_AMPLITUDE_ASF).quantize(
+        Decimal("0.0001"), rounding=ROUND_HALF_UP
+    )
+    text = format(percent, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def convert_amplitude(text: str, old_unit: str, new_unit: str) -> str:
+    """Four percent decimals keep ASF -> percent -> ASF exact for all 0..16383."""
+    return format_amplitude(amplitude_in_asf(text, old_unit), new_unit)
+
+
+def amplitude_spin_options(unit: str) -> dict:
+    """Spinbox range and display for the selected amplitude unit."""
+    if unit == "ASF":
+        return {"from_": 0, "to": MAX_AMPLITUDE_ASF, "increment": 1, "format": "%.0f"}
+    if unit == "%":
+        return {"from_": 0, "to": 100, "increment": 1, "format": "%.4f"}
+    raise ValueError("Unknown amplitude unit")
+
+
 @dataclass
 class ChannelWidgets:
     frequency: tk.StringVar
@@ -77,7 +124,10 @@ class ChannelWidgets:
     widgets: list[tk.Widget]
     frequency_unit: tk.StringVar
     frequency_spin: ttk.Spinbox
+    amplitude_unit: tk.StringVar
+    amplitude_spin: ttk.Spinbox
     previous_unit: str = "MHz"
+    previous_amplitude_unit: str = "ASF"
 
 
 @dataclass
@@ -679,16 +729,34 @@ class AD9910App:
         unit_selector.grid(row=0, column=1, padx=(4, 0))
         unit_selector.bind("<<ComboboxSelected>>", lambda _event, ch=index: self.change_frequency_unit(ch))
         widgets.extend((frequency_entry, unit_selector))
-        for column, variable in ((2, amplitude), (3, phase)):
-            entry = ttk.Spinbox(
-                self.table, textvariable=variable, justify=tk.RIGHT,
-                from_=0, to=1 if column == 2 else 359.999999,
-                increment=0.01 if column == 2 else 1, format="%.6f",
-                command=lambda ch=index: self._arrow_changed(ch),
-            )
-            entry.grid(row=row, column=column, padx=4, pady=2, sticky="ew")
-            entry.bind("<Return>", lambda _event, ch=index: self.stage_channel(ch))
-            widgets.append(entry)
+        # Amplitude has its own unit selector: raw ASF or percent of full scale.
+        amplitude_frame = ttk.Frame(self.table)
+        amplitude_frame.grid(row=row, column=2, padx=4, pady=2, sticky="ew")
+        amplitude_frame.columnconfigure(0, weight=1)
+        amplitude_unit = tk.StringVar(value="ASF")
+        amplitude_entry = ttk.Spinbox(
+            amplitude_frame, textvariable=amplitude, justify=tk.RIGHT,
+            **amplitude_spin_options("ASF"),
+            command=lambda ch=index: self._arrow_changed(ch),
+        )
+        amplitude_entry.grid(row=0, column=0, sticky="ew")
+        amplitude_entry.bind("<Return>", lambda _event, ch=index: self.stage_channel(ch))
+        amplitude_unit_selector = self._unit_combo(
+            amplitude_frame, amplitude_unit, AMPLITUDE_UNITS, width=5,
+        )
+        amplitude_unit_selector.grid(row=0, column=1, padx=(4, 0))
+        amplitude_unit_selector.bind(
+            "<<ComboboxSelected>>", lambda _event, ch=index: self.change_amplitude_unit(ch)
+        )
+        widgets.extend((amplitude_entry, amplitude_unit_selector))
+        phase_entry = ttk.Spinbox(
+            self.table, textvariable=phase, justify=tk.RIGHT,
+            from_=0, to=359.999999, increment=1, format="%.6f",
+            command=lambda ch=index: self._arrow_changed(ch),
+        )
+        phase_entry.grid(row=row, column=3, padx=4, pady=2, sticky="ew")
+        phase_entry.bind("<Return>", lambda _event, ch=index: self.stage_channel(ch))
+        widgets.append(phase_entry)
         shutter_button = ttk.Checkbutton(
             self.table,
             text="Open",
@@ -703,7 +771,10 @@ class AD9910App:
         set_button.grid(row=row, column=5, padx=4, pady=2)
         widgets.append(set_button)
         self.channel_rows.append(
-            ChannelWidgets(frequency, amplitude, phase, shutter, widgets, unit, frequency_entry)
+            ChannelWidgets(
+                frequency, amplitude, phase, shutter, widgets, unit,
+                frequency_entry, amplitude_unit, amplitude_entry,
+            )
         )
 
     def _arrow_changed(self, index: int) -> None:
@@ -730,6 +801,22 @@ class AD9910App:
         )
         self.frequency_wheel_remainders.clear()
 
+    def change_amplitude_unit(self, index: int) -> None:
+        """Convert the editable value only; Set/APPLY controls hardware updates."""
+        row = self.channel_rows[index]
+        selected = row.amplitude_unit.get()
+        try:
+            value = convert_amplitude(
+                row.amplitude.get(), row.previous_amplitude_unit, selected
+            )
+            options = amplitude_spin_options(selected)
+        except ValueError as exc:
+            row.amplitude_unit.set(row.previous_amplitude_unit)
+            messagebox.showerror("Amplitude conversion", str(exc))
+            return
+        row.amplitude.set(value)
+        row.previous_amplitude_unit = selected
+        row.amplitude_spin.configure(**options)
 
     def _settings_snapshot(self) -> dict:
         """Capture initialization inputs before asynchronous upload/configuration."""
@@ -1329,17 +1416,18 @@ class AD9910App:
             raise ValueError("Firmware clock mode is not confirmed.")
         return fit_channel(index + 1, CORRECTION_PATH)
 
-    def _validated_values(self, index: int) -> tuple[int, float, float] | None:
+    def _validated_values(self, index: int) -> tuple[int, int, float] | None:
         row = self.channel_rows[index]
         try:
             frequency = frequency_in_hz(row.frequency.get(), row.frequency_unit.get())
-            amplitude = float(row.amplitude.get())
+            amplitude = amplitude_in_asf(row.amplitude.get(), row.amplitude_unit.get())
+        except ValueError as exc:
+            messagebox.showerror("Invalid value", f"DDS {index + 1}: {exc}")
+            return None
+        try:
             phase = float(row.phase.get())
         except ValueError:
-            messagebox.showerror("Invalid value", f"DDS {index + 1}: enter numeric values.")
-            return None
-        if not 0.0 <= amplitude <= 1.0:
-            messagebox.showerror("Invalid amplitude", f"DDS {index + 1}: use 0..1.")
+            messagebox.showerror("Invalid phase", f"DDS {index + 1}: enter a numeric value.")
             return None
         if not 0.0 <= phase < 360.0:
             messagebox.showerror("Invalid phase", f"DDS {index + 1}: use 0..359.999999 degrees.")
@@ -1366,7 +1454,7 @@ class AD9910App:
         number = index + 1
         commands = (
             f"F {number} {frequency}",
-            f"A {number} {amplitude:.9g}",
+            f"A {number} {amplitude}",
             f"P {number} {phase:.9g}",
         )
         if not all(self.send(command) for command in commands):
@@ -1426,7 +1514,7 @@ class AD9910App:
         self.frequency_wheel_remainders.clear()
         for index, row in enumerate(self.channel_rows):
             row.frequency.set(format_scaled(INITIAL_FREQUENCY, FREQUENCY_UNITS[row.frequency_unit.get()]))
-            row.amplitude.set("0")
+            row.amplitude.set(format_amplitude(0, row.amplitude_unit.get()))
             row.phase.set("0")
             row.shutter.set(index < self.configured_count)
 

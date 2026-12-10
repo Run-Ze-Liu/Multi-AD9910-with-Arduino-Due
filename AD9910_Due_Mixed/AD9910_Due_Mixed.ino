@@ -30,7 +30,7 @@
 
   Commands (ASCII, newline terminated):
     HELLO | CONFIG <1..20> <I/E map>
-    F <dds> <0..499999999> | A <dds> <0..1>
+    F <dds> <0..499999999> | A <dds> <0..16383>
     P <dds> <0..359.999999> | SHUTTER <n> <0|1> | APPLY ALL
     STATUS [dds] | RESET | HELP
   F/A/P are staged until the common APPLY ALL. SHUTTER is immediate.
@@ -75,6 +75,7 @@ static_assert(SYSCLK_CALCULATED_HZ >= 420000000ULL &&
               "PLL SYSCLK must be 420 MHz..1 GHz");
 constexpr uint32_t SYSCLK_HZ = static_cast<uint32_t>(SYSCLK_CALCULATED_HZ);
 constexpr uint32_t INITIAL_FREQUENCY_HZ = 100000000UL;
+constexpr uint16_t ASF_MAX = 0x3FFF;  // 14-bit amplitude scale factor: 0..16383.
 constexpr uint32_t MAX_FREQUENCY_HZ = 499999999UL;
 constexpr uint32_t SPI_CLOCK_HZ = 2000000UL;
 const SPISettings AD9910_SPI_SETTINGS(SPI_CLOCK_HZ, MSBFIRST, SPI_MODE0);
@@ -201,14 +202,10 @@ uint32_t frequencyToFtw(uint32_t frequencyHz) {
   const uint64_t numerator = static_cast<uint64_t>(frequencyHz) * (1ULL << 32);
   return static_cast<uint32_t>((numerator + SYSCLK_HZ / 2ULL) / SYSCLK_HZ);
 }
-uint16_t amplitudeToAsf(double amplitude) {
-  return static_cast<uint16_t>(lround(amplitude * 16383.0));
-}
 uint16_t degreesToPhaseWord(double degrees) {
   const uint32_t rounded = static_cast<uint32_t>(lround(degrees * 65536.0 / 360.0));
   return static_cast<uint16_t>(rounded & 0xFFFFUL);
 }
-double asfToAmplitude(uint16_t asf) { return static_cast<double>(asf) / 16383.0; }
 double phaseWordToDegrees(uint16_t word) {
   return static_cast<double>(word) * 360.0 / 65536.0;
 }
@@ -228,10 +225,9 @@ bool setFrequency(uint8_t channel, uint32_t frequencyHz) {
   channelState[channel].frequencyHz = frequencyHz;
   return stageCurrentProfile(channel);
 }
-bool setAmplitude(uint8_t channel, double amplitude) {
-  if (!activeChannel(channel) || !isfinite(amplitude) ||
-      amplitude < 0.0 || amplitude > 1.0) return false;
-  channelState[channel].asf = amplitudeToAsf(amplitude);
+bool setAmplitude(uint8_t channel, uint16_t asf) {
+  if (!activeChannel(channel) || asf > ASF_MAX) return false;
+  channelState[channel].asf = asf;
   return stageCurrentProfile(channel);
 }
 bool setPhase(uint8_t channel, double degrees) {
@@ -336,7 +332,7 @@ void printChannelData(uint8_t channel) {
   Serial.print(" CS="); Serial.print(CS_PINS[channel]);
   Serial.print(" SHUTTER_PIN="); Serial.print(SHUTTER_PINS[channel]);
   Serial.print(" F="); Serial.print(s.frequencyHz);
-  Serial.print(" A="); Serial.print(asfToAmplitude(s.asf), 6);
+  Serial.print(" A="); Serial.print(s.asf);
   Serial.print(" P="); Serial.print(phaseWordToDegrees(s.phaseWord), 6);
   Serial.print(" SHUTTER="); Serial.print(s.shutterOpen ? 1 : 0);
   Serial.print(" STATE="); Serial.println(s.dirty ? "STAGED" : "APPLIED");
@@ -358,7 +354,7 @@ void printHelp() {
   Serial.println("DATA HELP HELLO");
   Serial.println("DATA HELP CONFIG <1..20> <I/E map>");
   Serial.println("DATA HELP F <dds> <0..499999999>");
-  Serial.println("DATA HELP A <dds> <0..1>");
+  Serial.println("DATA HELP A <dds> <0..16383>");
   Serial.println("DATA HELP P <dds> <0..359.999999>");
   Serial.println("DATA HELP SHUTTER <n> <0|1>");
   Serial.println("DATA HELP APPLY ALL");
@@ -463,12 +459,13 @@ void handleSerialLine() {
     Serial.print(value); Serial.println(" STAGED"); return;
   }
   if (strcmp(command, "A") == 0) {
-    double value = 0.0;
-    if (!parseDoubleValue(valueText, value) || !setAmplitude(channel, value)) {
-      replyError("RANGE", "amplitude must be 0..1"); return;
+    uint32_t value = 0;
+    if (!parseUint32(valueText, value) || value > ASF_MAX ||
+        !setAmplitude(channel, static_cast<uint16_t>(value))) {
+      replyError("RANGE", "amplitude must be 0..16383"); return;
     }
     Serial.print("OK A "); Serial.print(channel + 1); Serial.print(' ');
-    Serial.print(value, 6); Serial.println(" STAGED"); return;
+    Serial.print(value); Serial.println(" STAGED"); return;
   }
   if (strcmp(command, "P") == 0) {
     double value = 0.0;
